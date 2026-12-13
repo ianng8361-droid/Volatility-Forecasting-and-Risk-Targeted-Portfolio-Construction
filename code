@@ -1,0 +1,554 @@
+"""
+Volatility Forecasting and Risk-Targeted Portfolio Construction
+
+Compare EWMA and GARCH(1,1) volatility forecasts, then backtest
+inverse-volatility ETF portfolios against an equal-weight baseline.
+
+Example:
+    python main.py
+    python main.py --tickers SPY QQQ IWM TLT GLD --start 2018-01-01
+"""
+
+import argparse
+import warnings
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from arch import arch_model
+
+
+def download_prices(tickers, start, end=None):
+    """Download adjusted daily closing prices from Yahoo Finance."""
+    tickers = [ticker.upper() for ticker in tickers]
+
+    data = yf.download(
+        tickers=tickers,
+        start=start,
+        end=end,
+        auto_adjust=True,
+        progress=False,
+        group_by="column",
+        threads=True,
+    )
+
+    if data.empty:
+        raise RuntimeError("No market data downloaded. Check your tickers and dates.")
+
+    if isinstance(data.columns, pd.MultiIndex):
+        if "Close" in data.columns.get_level_values(0):
+            prices = data.xs("Close", axis=1, level=0)
+        elif "Close" in data.columns.get_level_values(1):
+            prices = data.xs("Close", axis=1, level=1)
+        else:
+            raise RuntimeError("Downloaded data does not contain closing prices.")
+    else:
+        if "Close" not in data.columns:
+            raise RuntimeError("Downloaded data does not contain closing prices.")
+        prices = data[["Close"]].rename(columns={"Close": tickers[0]})
+
+    prices = prices.reindex(columns=tickers)
+    prices = prices.dropna(how="all").ffill().dropna(how="any")
+
+    if prices.empty:
+        raise RuntimeError("No overlapping price history for the selected tickers.")
+
+    return prices.astype(float)
+
+
+def calculate_returns(prices):
+    """Calculate close-to-close simple returns."""
+    returns = prices.pct_change(fill_method=None).dropna(how="any")
+
+    if returns.empty:
+        raise ValueError("Not enough price data to calculate returns.")
+
+    return returns
+
+
+def ewma_volatility(history, decay=0.94):
+    """
+    Calculate one-step-ahead EWMA daily volatility.
+
+    The forecast uses observations in `history`, which must end before
+    the date on which the forecast is applied.
+    """
+    values = history.dropna().to_numpy(dtype=float)
+
+    if len(values) < 2:
+        return np.nan
+
+    # Initialize variance using the first observation, then update with
+    # the remaining historical returns.
+    variance = values[0] ** 2
+
+    for value in values[1:]:
+        variance = decay * variance + (1.0 - decay) * value**2
+
+    return float(np.sqrt(max(variance, 0.0)))
+
+
+def garch_volatility(history):
+    """Fit a zero-mean GARCH(1,1) model and forecast daily volatility."""
+    values = history.dropna().to_numpy(dtype=float)
+
+    if len(values) < 30:
+        return np.nan
+
+    # Scaling returns to percentages helps numerical optimization.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+
+        model = arch_model(
+            values * 100.0,
+            mean="Zero",
+            vol="GARCH",
+            p=1,
+            q=1,
+            dist="normal",
+            rescale=False,
+        )
+
+        fitted = model.fit(
+            disp="off",
+            show_warning=False,
+            options={"maxiter": 250},
+        )
+
+    forecast_variance = fitted.forecast(
+        horizon=1,
+        reindex=False,
+    ).variance.iloc[-1, 0]
+
+    # Convert percentage variance back to decimal-return variance.
+    return float(np.sqrt(max(forecast_variance, 0.0)) / 100.0)
+
+
+def create_forecasts(returns, lookback=252, rebalance_every=5):
+    """
+    Generate EWMA and GARCH volatility forecasts.
+
+    Each forecast is timestamped at the end of its estimation window.
+    It is used only for returns after that timestamp.
+    """
+    if lookback < 30:
+        raise ValueError("Lookback must be at least 30 trading days.")
+
+    if rebalance_every < 1:
+        raise ValueError("Rebalance interval must be at least 1 day.")
+
+    ewma_rows = []
+    garch_rows = []
+    forecast_dates = []
+
+    for index in range(lookback, len(returns), rebalance_every):
+        date = returns.index[index]
+
+        # Do not include the return on `date` in the forecast.
+        history = returns.iloc[index - lookback:index]
+
+        ewma_row = {}
+        garch_row = {}
+
+        for ticker in returns.columns:
+            ewma_row[ticker] = ewma_volatility(history[ticker])
+
+            try:
+                garch_row[ticker] = garch_volatility(history[ticker])
+            except Exception:
+                # A GARCH optimizer can fail on an individual window.
+                garch_row[ticker] = np.nan
+
+        forecast_dates.append(date)
+        ewma_rows.append(ewma_row)
+        garch_rows.append(garch_row)
+
+    ewma = pd.DataFrame(ewma_rows, index=forecast_dates)
+    garch = pd.DataFrame(garch_rows, index=forecast_dates)
+
+    ewma.index.name = "Date"
+    garch.index.name = "Date"
+
+    return {"EWMA": ewma, "GARCH": garch}
+
+
+def inverse_volatility_weights(volatility, max_weight=0.40):
+    """
+    Create long-only inverse-volatility weights.
+
+    If the weight cap prevents full investment, the remainder stays in cash.
+    """
+    if not 0 < max_weight <= 1:
+        raise ValueError("Maximum weight must be between 0 and 1.")
+
+    volatility = volatility.replace([np.inf, -np.inf], np.nan).dropna()
+    volatility = volatility[volatility > 0]
+
+    weights = pd.Series(0.0, index=volatility.index)
+
+    if volatility.empty:
+        return weights
+
+    scores = 1.0 / volatility
+    active_tickers = list(scores.index)
+    remaining_weight = 1.0
+
+    while active_tickers:
+        active_scores = scores.loc[active_tickers]
+        proposed = remaining_weight * active_scores / active_scores.sum()
+
+        over_cap = proposed[proposed > max_weight + 1e-12]
+
+        if over_cap.empty:
+            weights.loc[active_tickers] = proposed
+            break
+
+        for ticker in over_cap.index:
+            weights.loc[ticker] = max_weight
+            remaining_weight -= max_weight
+            active_tickers.remove(ticker)
+
+        if remaining_weight <= 1e-12:
+            break
+
+    return weights
+
+
+def build_weight_history(
+    returns,
+    forecasts,
+    rebalance_every=5,
+    max_weight=0.40,
+):
+    """Apply each forecast starting on the next trading day."""
+    weights = pd.DataFrame(
+        0.0,
+        index=returns.index,
+        columns=returns.columns,
+    )
+
+    for forecast_date, forecast in forecasts.iterrows():
+        try:
+            forecast_position = returns.index.get_loc(forecast_date)
+        except KeyError:
+            continue
+
+        start_position = forecast_position + 1
+        end_position = min(start_position + rebalance_every, len(returns))
+
+        if start_position >= len(returns):
+            continue
+
+        target = inverse_volatility_weights(
+            forecast.reindex(returns.columns),
+            max_weight=max_weight,
+        )
+
+        weights.iloc[start_position:end_position] = (
+            target.reindex(returns.columns, fill_value=0.0).to_numpy()
+        )
+
+    return weights
+
+
+def build_equal_weight_history(returns, lookback=252, rebalance_every=5):
+    """Create an equal-weight baseline with the same warm-up and rebalance schedule."""
+    weights = pd.DataFrame(
+        0.0,
+        index=returns.index,
+        columns=returns.columns,
+    )
+
+    for start in range(lookback + 1, len(returns), rebalance_every):
+        end = min(start + rebalance_every, len(returns))
+        weights.iloc[start:end] = 1.0 / len(returns.columns)
+
+    return weights
+
+
+def simulate_portfolio(returns, target_weights, transaction_cost_bps=5.0):
+    """
+    Simulate holdings that drift between rebalance dates.
+
+    The cost is charged on one-way turnover when the target allocation changes.
+    """
+    if transaction_cost_bps < 0:
+        raise ValueError("Transaction cost cannot be negative.")
+
+    target_weights = target_weights.reindex(
+        index=returns.index,
+        columns=returns.columns,
+    ).fillna(0.0)
+
+    daily_pnl = np.zeros(len(returns), dtype=float)
+    held_weights = np.zeros(len(returns.columns), dtype=float)
+    last_target = None
+    cost_rate = transaction_cost_bps / 10_000.0
+
+    for i in range(len(returns)):
+        target = target_weights.iloc[i].to_numpy(dtype=float)
+
+        if target.sum() > 0:
+            is_new_target = (
+                last_target is None
+                or not np.allclose(target, last_target)
+            )
+
+            if is_new_target:
+                turnover = np.abs(target - held_weights).sum()
+                held_weights = target.copy()
+                last_target = target.copy()
+            else:
+                turnover = 0.0
+        else:
+            # Zero weights after a live allocation mean move to cash.
+            turnover = (
+                np.abs(held_weights).sum()
+                if last_target is not None
+                else 0.0
+            )
+            held_weights = np.zeros(len(returns.columns), dtype=float)
+            last_target = None
+
+        asset_returns = returns.iloc[i].to_numpy(dtype=float)
+        gross_return = float(np.dot(held_weights, asset_returns))
+        net_return = gross_return - turnover * cost_rate
+        daily_pnl[i] = net_return
+
+        # Let holdings drift after the day's returns.
+        denominator = 1.0 + gross_return
+        if denominator > 0:
+            held_weights = (
+                held_weights * (1.0 + asset_returns) / denominator
+            )
+
+    return pd.Series(
+        daily_pnl,
+        index=returns.index,
+        name="net_return",
+    )
+
+
+def performance_summary(daily_returns):
+    """Calculate common annualized portfolio statistics."""
+    daily_returns = daily_returns.dropna().astype(float)
+
+    if daily_returns.empty:
+        return {
+            "CAGR": np.nan,
+            "Annualized Volatility": np.nan,
+            "Sharpe": np.nan,
+            "Max Drawdown": np.nan,
+        }
+
+    wealth = (1.0 + daily_returns).cumprod()
+    years = len(daily_returns) / 252.0
+
+    if wealth.iloc[-1] > 0 and years > 0:
+        cagr = wealth.iloc[-1] ** (1.0 / years) - 1.0
+    else:
+        cagr = np.nan
+
+    annual_volatility = daily_returns.std(ddof=1) * np.sqrt(252)
+
+    if daily_returns.std(ddof=1) > 0:
+        sharpe = (
+            daily_returns.mean()
+            / daily_returns.std(ddof=1)
+            * np.sqrt(252)
+        )
+    else:
+        sharpe = np.nan
+
+    drawdown = wealth / wealth.cummax() - 1.0
+
+    return {
+        "CAGR": cagr,
+        "Annualized Volatility": annual_volatility,
+        "Sharpe": sharpe,
+        "Max Drawdown": drawdown.min(),
+    }
+
+
+def calculate_forecast_metrics(returns, forecasts):
+    """Score forecasts against next-day absolute and squared returns."""
+    observations = []
+
+    for forecast_date, row in forecasts.iterrows():
+        try:
+            next_position = returns.index.get_loc(forecast_date) + 1
+        except KeyError:
+            continue
+
+        if next_position >= len(returns):
+            continue
+
+        realized_returns = returns.iloc[next_position]
+
+        for ticker, predicted_volatility in row.items():
+            if not np.isfinite(predicted_volatility) or predicted_volatility <= 0:
+                continue
+
+            realized_abs_return = abs(float(realized_returns[ticker]))
+            realized_variance = float(realized_returns[ticker] ** 2)
+            predicted_variance = float(predicted_volatility**2)
+
+            observations.append({
+                "Ticker": ticker,
+                "Squared Error": (
+                    predicted_volatility - realized_abs_return
+                ) ** 2,
+                "Absolute Error": abs(
+                    predicted_volatility - realized_abs_return
+                ),
+                "QLIKE": (
+                    np.log(predicted_variance)
+                    + realized_variance / predicted_variance
+                ),
+            })
+
+    if not observations:
+        return pd.DataFrame(columns=["Ticker", "RMSE", "MAE", "QLIKE"])
+
+    frame = pd.DataFrame(observations)
+
+    metrics = frame.groupby("Ticker").agg(
+        RMSE=("Squared Error", lambda values: np.sqrt(values.mean())),
+        MAE=("Absolute Error", "mean"),
+        QLIKE=("QLIKE", "mean"),
+    )
+
+    return metrics.reset_index()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Volatility forecasting and ETF portfolio backtest."
+    )
+
+    parser.add_argument(
+        "--tickers",
+        nargs="+",
+        default=["SPY", "QQQ", "IWM", "TLT", "GLD"],
+    )
+    parser.add_argument("--start", default="2015-01-01")
+    parser.add_argument("--end", default=None)
+    parser.add_argument("--lookback", type=int, default=252)
+    parser.add_argument("--rebalance-every", type=int, default=5)
+    parser.add_argument("--max-weight", type=float, default=0.40)
+    parser.add_argument("--transaction-cost-bps", type=float, default=5.0)
+    parser.add_argument("--output-dir", default="outputs")
+
+    args = parser.parse_args()
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    prices = download_prices(args.tickers, args.start, args.end)
+    returns = calculate_returns(prices)
+
+    if len(returns) <= args.lookback + 1:
+        raise ValueError(
+            "Not enough data for the selected lookback. "
+            "Use an earlier start date or a shorter lookback."
+        )
+
+    forecasts = create_forecasts(
+        returns,
+        lookback=args.lookback,
+        rebalance_every=args.rebalance_every,
+    )
+
+    strategy_returns = {}
+    summary_rows = []
+
+    # Run EWMA- and GARCH-based inverse-volatility strategies.
+    for model_name, forecast in forecasts.items():
+        weights = build_weight_history(
+            returns,
+            forecast,
+            rebalance_every=args.rebalance_every,
+            max_weight=args.max_weight,
+        )
+
+        net_returns = simulate_portfolio(
+            returns,
+            weights,
+            transaction_cost_bps=args.transaction_cost_bps,
+        )
+
+        active_days = weights.sum(axis=1) > 0
+        net_returns_active = net_returns.loc[active_days]
+
+        strategy_name = f"{model_name} inverse-volatility"
+        strategy_returns[strategy_name] = net_returns
+
+        summary_rows.append({
+            "Strategy": strategy_name,
+            **performance_summary(net_returns_active),
+        })
+
+        forecast.to_csv(output_dir / f"{model_name.lower()}_forecasts.csv")
+        weights.to_csv(output_dir / f"{model_name.lower()}_weights.csv")
+
+        forecast_metrics = calculate_forecast_metrics(returns, forecast)
+        forecast_metrics.to_csv(
+            output_dir / f"{model_name.lower()}_forecast_metrics.csv",
+            index=False,
+        )
+
+    # Equal-weight baseline.
+    equal_weights = build_equal_weight_history(
+        returns,
+        lookback=args.lookback,
+        rebalance_every=args.rebalance_every,
+    )
+
+    equal_returns = simulate_portfolio(
+        returns,
+        equal_weights,
+        transaction_cost_bps=args.transaction_cost_bps,
+    )
+
+    equal_active_days = equal_weights.sum(axis=1) > 0
+    strategy_returns["Equal-weight"] = equal_returns
+
+    summary_rows.append({
+        "Strategy": "Equal-weight",
+        **performance_summary(equal_returns.loc[equal_active_days]),
+    })
+
+    equal_weights.to_csv(output_dir / "equal_weight_weights.csv")
+
+    summary = pd.DataFrame(summary_rows).set_index("Strategy")
+    summary.to_csv(output_dir / "performance_summary.csv")
+
+    pd.DataFrame(strategy_returns).to_csv(
+        output_dir / "daily_strategy_returns.csv"
+    )
+
+    # Plot growth of $1.
+    wealth = (
+        1.0 + pd.DataFrame(strategy_returns).fillna(0.0)
+    ).cumprod()
+
+    ax = wealth.plot(
+        figsize=(11, 6),
+        title="Volatility-Scaled ETF Portfolio (Net of Costs)",
+    )
+    ax.set_ylabel("Growth of $1")
+    ax.set_xlabel("Date")
+    ax.grid(alpha=0.25)
+
+    plt.tight_layout()
+    plt.savefig(output_dir / "equity_curve.png", dpi=160)
+    plt.close()
+
+    print("\nPerformance summary:")
+    print(summary.to_string(float_format=lambda value: f"{value:.4f}"))
+    print(f"\nOutput files saved in: {output_dir.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
